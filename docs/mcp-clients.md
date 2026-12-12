@@ -26,13 +26,12 @@ Codex 使用 TOML `[mcp_servers.qnap-ai-control]`，Hermes 使用 YAML `mcp_serv
 
 如果某个智能体已经安装过本 MCP，NAS 更新后不需要重新发现 NAS 端路由，但需要让该智能体使用当前版本的 Mac bridge：
 
-1. 更新 Mac 上的仓库到 v2.1.2 分支或发布版本：
+1. 更新 Mac 上的仓库到最新 `main`：
 
    ```bash
    cd /path/to/qnap-ai-control-suite
-   git fetch origin
-   git checkout codex/v2.1-webui-token-management
-   git pull
+   git switch main
+   git pull --ff-only origin main
    cd mac-bridge
    npm ci --ignore-scripts --no-audit --no-fund
    ```
@@ -50,6 +49,8 @@ Codex 使用 TOML `[mcp_servers.qnap-ai-control]`，Hermes 使用 YAML `mcp_serv
    5. `nas_qnap_ecosystem`，确认 UPS reason 与状态一致。
 
 如果 `QACS_BASE_URL` 或 `QACS_TOKEN` 没有变化，不需要修改。NAS 上的 Token 改变时，才需要同步更新每个客户端的 `QACS_TOKEN`。
+
+支持显示工具标题的客户端会看到「按行读文件」「查看容器」等中文名称，配置和脚本继续使用原有的 `nas_*` 标识。客户端为调用请求进度时，会收到「处理中：重启 NAS」等提示。审批窗口会显示具体操作和目标，异步任务及 QPKG 安装仍需查询最终状态。
 
 验证顺序：
 

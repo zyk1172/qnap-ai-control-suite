@@ -2,7 +2,7 @@ import { request, retryRequest } from "./client.js";
 import { approvalRequestTimeoutMs } from "./config.js";
 import { ElicitResultSchema } from "@modelcontextprotocol/sdk/types.js";
 
-export const unsupportedApprovalMessage = "Sensitive operation requires explicit user approval, but the current MCP client does not support interactive approval.";
+export const unsupportedApprovalMessage = "此操作需要确认，当前 MCP 客户端不支持交互审批。";
 
 export class ApprovalFlowError extends Error {
   constructor(code, message, ticket = {}, extra = {}) {
@@ -18,7 +18,7 @@ export function isApprovalRequired(error) {
   return error?.code === "approval_required" && Boolean(error?.details?.approval_id) && Boolean(error?.requestSpec);
 }
 
-export async function handleApprovalRequired({ server, error, signal }) {
+export async function handleApprovalRequired({ server, error, signal, label, onApproved }) {
   const ticket = normalizeTicket(error.details);
   if (!supportsFormElicitation(server)) {
     throw new ApprovalFlowError("approval_interaction_unavailable", unsupportedApprovalMessage, ticket);
@@ -26,10 +26,10 @@ export async function handleApprovalRequired({ server, error, signal }) {
 
   let decision;
   try {
-    decision = await requestUserApproval(server, ticket, signal);
+    decision = await requestUserApproval(server, ticket, signal, label);
   } catch (approvalError) {
     if (approvalError instanceof ApprovalFlowError) throw approvalError;
-    throw new ApprovalFlowError("approval_interaction_failed", "Could not obtain explicit user approval; the operation was not executed.", ticket);
+    throw new ApprovalFlowError("approval_interaction_failed", "未能获得确认，操作未执行。", ticket);
   }
 
   let decisionResult;
@@ -42,7 +42,7 @@ export async function handleApprovalRequired({ server, error, signal }) {
   } catch (decisionError) {
     throw new ApprovalFlowError(
       decisionError?.code || "approval_decision_failed",
-      "The approval decision could not be recorded; the operation was not executed.",
+      "未能记录审批结果，操作未执行。",
       ticket,
       { upstream_code: decisionError?.code }
     );
@@ -52,17 +52,18 @@ export async function handleApprovalRequired({ server, error, signal }) {
   if (decisionResult?.state !== expectedState) {
     throw new ApprovalFlowError(
       "approval_decision_unconfirmed",
-      "The approval decision was not confirmed by the NAS; the operation was not executed.",
+      "NAS 未确认审批结果，操作未执行。",
       { ...ticket, state: decisionResult?.state },
       { upstream_code: "unexpected_approval_state" }
     );
   }
 
   if (decision === "deny") {
-    throw new ApprovalFlowError("approval_denied", "User denied this sensitive operation.", { ...ticket, state: "denied" });
+    throw new ApprovalFlowError("approval_denied", "已拒绝，操作未执行。", { ...ticket, state: "denied" });
   }
 
   try {
+    onApproved?.();
     // This is the only automatic retry in the approval flow. The prepared
     // request preserves the exact method, path, serialized body, request ID,
     // idempotency key, and timeout policy from the initial attempt.
@@ -77,14 +78,14 @@ export async function handleApprovalRequired({ server, error, signal }) {
   }
 }
 
-export async function requestUserApproval(server, ticket, signal) {
+export async function requestUserApproval(server, ticket, signal, label) {
   if (!supportsFormElicitation(server)) {
     throw new ApprovalFlowError("approval_interaction_unavailable", unsupportedApprovalMessage, ticket);
   }
   const timeout = approvalTimeoutForTicket(ticket);
   const params = {
     mode: "form",
-    message: approvalMessage(ticket),
+    message: approvalMessage(ticket, label),
     // The decision field is optional on purpose. A client such as Hermes may
     // return action=accept with content={}, which means approve once for this
     // simple two-choice approval request.
@@ -93,8 +94,8 @@ export async function requestUserApproval(server, ticket, signal) {
       properties: {
         decision: {
           type: "string",
-          title: "Decision",
-          description: "Choose approve once or deny.",
+          title: "审批决定",
+          description: "approve 表示允许一次，deny 表示拒绝。",
           enum: ["approve", "deny"]
         }
       }
@@ -133,7 +134,7 @@ export function decisionFromResult(result, ticket) {
   const action = result?.action;
   if (action === "decline" || action === "cancel") return "deny";
   if (action !== "accept") {
-    throw new ApprovalFlowError("approval_invalid_response", "The client returned an invalid approval response; the operation was not executed.", ticket);
+    throw new ApprovalFlowError("approval_invalid_response", "客户端返回的审批结果无效，操作未执行。", ticket);
   }
   const content = result?.content;
   if (!content || (typeof content === "object" && Object.keys(content).length === 0)) return "approve";
@@ -160,27 +161,27 @@ function normalizeTicket(value = {}) {
   };
 }
 
-function approvalMessage(ticket) {
+function approvalMessage(ticket, label) {
   const lines = [
-    "QNAP AI Control requests approval for a sensitive operation.",
-    `Operation: ${ticket.operation || "unknown"}`,
-    `Target: ${ticket.target || "unspecified"}`,
-    `Risk: ${ticket.risk || "sensitive"}`,
-    `Summary: ${ticket.summary || "Sensitive operation"}`
+    `确认${label || "执行 NAS 操作"}？`,
+    `操作标识：${ticket.operation || "未知"}`,
+    `目标：${ticket.target || "未指定"}`,
+    `风险：${{ sensitive: "敏感", write: "写入", read: "读取" }[ticket.risk] || "未知"}`
   ];
-  if (ticket.expires_at) lines.push(`Expires: ${ticket.expires_at}`);
-  lines.push("Choose approve once to execute this exact request, or deny to stop it.");
+  if (ticket.summary) lines.push(`摘要：${ticket.summary}`);
+  if (ticket.expires_at) lines.push(`有效期至：${ticket.expires_at}`);
+  lines.push("允许后仅执行本次请求。");
   return lines.join("\n");
 }
 
 function retryMessage(code) {
   switch (code) {
-    case "approval_expired": return "Approval expired before the operation could run. Start the operation again.";
-    case "approval_used": return "This approval was already used; the operation was not retried.";
-    case "approval_mismatch": return "The approval did not match the original request; the operation was not retried.";
-    case "approval_not_approved": return "The approval was not recorded as approved; the operation was not executed.";
-    case "approval_denied": return "User denied this sensitive operation.";
-    default: return "The approved operation could not be retried; the operation was not automatically repeated.";
+    case "approval_expired": return "审批已过期，请重新发起操作。";
+    case "approval_used": return "审批已使用，操作未重试。";
+    case "approval_mismatch": return "审批与原请求不符，操作未重试。";
+    case "approval_not_approved": return "审批未通过，操作未执行。";
+    case "approval_denied": return "已拒绝，操作未执行。";
+    default: return "审批后的请求未能完成，请先检查 NAS 状态。";
   }
 }
 

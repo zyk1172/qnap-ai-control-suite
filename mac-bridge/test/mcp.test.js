@@ -63,6 +63,8 @@ test("optional toolsets expose typed QNAP contracts and compatibility fallbacks"
   const { messages } = await listTools({ QACS_TOOLSETS: "core,raw,files,docker,storage,network,qnap,admin,compat" });
   const tools = messages[1].result.tools;
   const names = tools.map((tool) => tool.name);
+  assert.ok(tools.every((tool) => /\p{Script=Han}/u.test(tool.title || "")), "all registered tools need a Chinese title");
+  assert.equal(tools.find((tool) => tool.name === "nas_file_read_lines").title, "按行读文件");
   for (const name of [
     "nas_exec", "nas_file_read", "nas_docker_command", "nas_qpkg_manage", "nas_disks", "nas_disk_io", "nas_raid_manage",
     "nas_qnap_probe", "nas_virtual_switch_action", "nas_system_config_action", "nas_firmware_action", "nas_notification_action",
