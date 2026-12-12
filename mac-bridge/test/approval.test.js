@@ -14,14 +14,23 @@ test("sensitive tool uses elicitation, records approval, and retries the exact r
     const harness = await startBridge(fixture.baseUrl);
     try {
       await initialize(harness, { elicitation: {} });
-      const call = harness.request("tools/call", { name: "nas_power", arguments: { action: "reboot", idempotency_key: "idem-1" } });
+      const call = harness.request("tools/call", {
+        name: "nas_power",
+        arguments: { action: "reboot", idempotency_key: "idem-1" },
+        _meta: { progressToken: "reboot" }
+      });
+      const initialProgress = await harness.waitFor("notifications/progress");
+      assert.deepEqual(initialProgress.params, { progressToken: "reboot", progress: 1, message: "处理中：重启 NAS" });
       const elicitation = await harness.waitFor("elicitation/create");
       assert.equal(elicitation.params.mode, "form");
+      assert.match(elicitation.params.message, /^确认重启 NAS？/);
       assert.match(elicitation.params.message, /system\.power/);
-      assert.match(elicitation.params.message, /sensitive/i);
+      assert.match(elicitation.params.message, /风险：敏感/);
       assert.deepEqual(elicitation.params.requestedSchema.properties.decision.enum, ["approve", "deny"]);
       harness.respond(elicitation.id, { action: "accept", content: {} });
 
+      const approvedProgress = await harness.waitFor("notifications/progress");
+      assert.deepEqual(approvedProgress.params, { progressToken: "reboot", progress: 2, message: "已确认，继续处理：重启 NAS" });
       const result = (await call).result;
       assert.equal(result.isError, false, JSON.stringify(result));
       assert.deepEqual(result.structuredContent, { action: "reboot", executed: true });
@@ -55,10 +64,13 @@ test("elicitation decline records deny and never retries the sensitive request",
       await initialize(harness, { elicitation: { form: {} } });
       const call = harness.request("tools/call", { name: "nas_power", arguments: { action: "shutdown" } });
       const elicitation = await harness.waitFor("elicitation/create");
+      assert.match(elicitation.params.message, /^确认关闭 NAS？/);
       harness.respond(elicitation.id, { action: "decline" });
       const result = (await call).result;
       assert.equal(result.isError, true, JSON.stringify(result));
-      assert.match(result.content[0].text, /denied/i);
+      assert.equal(result.content[0].text, "已拒绝，操作未执行。");
+      assert.equal(result.structuredContent.approval_status, "approval_denied");
+      assert.equal(harness.hasNotification("notifications/progress"), false);
       assert.deepEqual(fixture.records.map((record) => record.url), [
         "/v1/system/power",
         "/v1/approvals/ticket-1/decision"
@@ -80,8 +92,35 @@ test("unsupported elicitation fails closed without deciding or retrying", async 
       await initialize(harness, {});
       const result = (await harness.request("tools/call", { name: "nas_power", arguments: { action: "reboot" } })).result;
       assert.equal(result.isError, true, JSON.stringify(result));
-      assert.match(result.content[0].text, /current MCP client does not support interactive approval/);
+      assert.match(result.content[0].text, /当前 MCP 客户端不支持交互审批/);
       assert.deepEqual(fixture.records.map((record) => record.url), ["/v1/system/power"]);
+    } finally {
+      await harness.close();
+    }
+  } finally {
+    await fixture.close();
+  }
+});
+
+test("approved QPKG install reports queue acceptance and keeps completion unverified", async () => {
+  const fixture = await createFixture();
+  try {
+    const harness = await startBridge(fixture.baseUrl);
+    try {
+      await initialize(harness, { elicitation: { form: {} } });
+      const call = harness.request("tools/call", {
+        name: "nas_qpkg_manage",
+        arguments: { action: "install_file", path: "/share/qacs-test.qpkg" }
+      });
+      const elicitation = await harness.waitFor("elicitation/create");
+      assert.match(elicitation.params.message, /^确认从文件安装 QPKG？/);
+      assert.match(elicitation.params.message, /目标：\/share\/qacs-test\.qpkg/);
+      harness.respond(elicitation.id, { action: "accept", content: {} });
+      const { result } = await call;
+      assert.equal(result.isError, false);
+      assert.equal(result.content[0].text, "QPKG 请求已受理，结果待验证。");
+      assert.equal(result.structuredContent.completion_verified, false);
+      assert.equal(result.structuredContent.verification.tool, "nas_qpkg_list");
     } finally {
       await harness.close();
     }
@@ -127,15 +166,19 @@ test("approval elicitation uses a bounded, ticket-aware timeout", async () => {
 
 async function createFixture() {
   const records = [];
-  let powerAttempts = 0;
+  let operationAttempts = 0;
   const createdAt = new Date().toISOString();
   const expiresAt = new Date(Date.now() + 600_000).toISOString();
   const server = createServer(async (request, response) => {
     const body = await readBody(request);
     records.push({ url: request.url, method: request.method, headers: request.headers, body });
-    if (request.url === "/v1/system/power") {
-      powerAttempts += 1;
-      if (powerAttempts === 1) {
+    if (request.url === "/v1/system/power" || request.url === "/v1/qnap/qpkg/manage") {
+      operationAttempts += 1;
+      const { action, path } = JSON.parse(body);
+      const isPower = request.url === "/v1/system/power";
+      const operation = isPower ? "system.power" : "qpkg.manage";
+      const target = isPower ? action : path;
+      if (operationAttempts === 1) {
         return sendJson(response, 409, {
           ok: false,
           error: {
@@ -144,10 +187,10 @@ async function createFixture() {
             details: {
               approval_id: "ticket-1",
               request_id: "request-1",
-              operation: "system.power",
+              operation,
               risk: "sensitive",
-              target: "reboot",
-              summary: "sensitive system.power target=reboot",
+              target,
+              summary: `sensitive ${operation} target=${target}`,
               state: "pending",
               created_at: createdAt,
               expires_at: expiresAt
@@ -155,7 +198,7 @@ async function createFixture() {
           }
         });
       }
-      return sendJson(response, 200, { ok: true, data: { action: "reboot", executed: true } });
+      return sendJson(response, 200, { ok: true, data: isPower ? { action, executed: true } : { argv: ["qpkg_cli", "--manually", path], exit_code: 0 } });
     }
     if (request.url === "/v1/approvals/ticket-1/decision") {
       const decision = JSON.parse(body).decision;
@@ -223,6 +266,9 @@ async function startBridge(baseUrl) {
     },
     respond(id, result) {
       child.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", id, result })}\n`);
+    },
+    hasNotification(method) {
+      return notifications.some((message) => message.method === method);
     },
     waitFor(method, timeoutMs = 2000) {
       const existingIndex = notifications.findIndex((message) => message.method === method);

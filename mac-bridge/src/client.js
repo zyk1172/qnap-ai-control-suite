@@ -125,6 +125,12 @@ export function toolResult(data, isError = false) {
 }
 
 function summarize(data) {
+  if (data.operation_phase === "queued_or_processing" && data.completion_verified === false) {
+    return data.id && data.status ? "已提交 QPKG 任务，结果待验证。" : "QPKG 请求已受理，结果待验证。";
+  }
+  if (data.status === "scheduled" && data.completion_verified === false) {
+    return "操作已安排，结果待验证。";
+  }
   if (data.approval_status === "approval_denied" || data.approval_status === "denied") return data.message || "User denied this sensitive operation.";
   if (data.approval_status === "approval_interaction_unavailable") return data.message || "Sensitive operation requires explicit user approval, but the current MCP client does not support interactive approval.";
   if (data.approval_status === "approval_expired") return data.message || "Approval expired before the operation could run. Start the operation again.";

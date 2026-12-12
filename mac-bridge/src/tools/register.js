@@ -3,6 +3,7 @@ import { toolResult, withRequestSignal } from "../client.js";
 import { ApprovalFlowError, handleApprovalRequired, isApprovalRequired, unsupportedApprovalMessage } from "../approval.js";
 import { toolsetEnabled } from "../config.js";
 import { normalizeToolOutput, structuredToolError } from "./contracts.js";
+import { operationLabel, toolTitles } from "./labels.js";
 
 export { z };
 export const commandResultSchema = z.object({ argv: z.array(z.string()).optional(), exit_code: z.number().int().optional(), stdout: z.string().optional(), stderr: z.string().optional(), dry_run: z.boolean().optional() }).passthrough();
@@ -16,13 +17,21 @@ export function register(server, name, description, inputSchema, call, annotatio
   const effectiveDescription = name === "nas_qpkg_manage"
     ? "Manage a QPKG. For install/download/update operations, QTS qpkg_cli exit 0 may only acknowledge queue acceptance; inspect completion_verified/verification and confirm final package registration/version/process/health before treating the operation as complete."
     : description;
-  const handler = async (args, signal) => {
+  const title = toolTitles[name];
+  const handler = async (args, extra) => {
+    const label = operationLabel(name, args);
+    const signal = extra?.signal;
+    sendProgress(extra, 1, `处理中：${label}`);
     try {
       return toolResult(normalizeToolOutput(name, args, await call(args)));
     } catch (error) {
       if (isApprovalRequired(error)) {
         try {
-          return toolResult(await handleApprovalRequired({ server, error, signal }));
+          const result = await handleApprovalRequired({
+            server, error, signal, label,
+            onApproved: () => sendProgress(extra, 2, `已确认，继续处理：${label}`)
+          });
+          return toolResult(normalizeToolOutput(name, args, result));
         } catch (flowError) {
           if (flowError instanceof ApprovalFlowError || flowError?.isApprovalFlowError) {
             return toolResult(flowError.details, true);
@@ -36,9 +45,19 @@ export function register(server, name, description, inputSchema, call, annotatio
       return toolResult(structuredToolError(error), true);
     }
   };
-  server.registerTool(name, { description: effectiveDescription, inputSchema: schema, outputSchema: outputFor(name), annotations }, (args, extra) =>
-    withRequestSignal(extra?.signal, () => handler(args, extra?.signal))
+  server.registerTool(name, { title, description: effectiveDescription, inputSchema: schema, outputSchema: outputFor(name), annotations }, (args, extra) =>
+    withRequestSignal(extra?.signal, () => handler(args, extra))
   );
+}
+
+function sendProgress(extra, progress, message) {
+  const progressToken = extra?._meta?.progressToken;
+  if (progressToken === undefined || extra.signal?.aborted) return;
+  // A display notification should not block or fail the NAS request.
+  void extra.sendNotification({
+    method: "notifications/progress",
+    params: { progressToken, progress, message }
+  }).catch(() => {});
 }
 
 function withControlFields(schema) {
